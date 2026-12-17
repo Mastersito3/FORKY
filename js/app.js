@@ -6,7 +6,7 @@
 import * as C from "./calc.js";
 import { rutinaParaCargar, RUTINA_ID } from "./rutina-pdf.js";
 
-export const VERSION = "2.0.0";
+export const VERSION = "2.0.1";
 const LOCAL = new URLSearchParams(location.search).has("local");
 const DB = await import(LOCAL ? "./db-local.js" : "./db.js");
 
@@ -33,7 +33,7 @@ const NOMBRES_DIA = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sáb
 const aj = () => {
   const a = S.ajustesRaw || {};
   const viejo = a.entreno && a.entreno.descansoMin ? a.entreno.descansoMin * 60 : null;
-  return { descanso: a.descanso ?? viejo ?? 90, tema: a.tema === "noche" ? "noche" : "dia", unidad: a.unidad === "lb" ? "lb" : "kg" };
+  return { descanso: a.descanso ?? viejo ?? 90, sonido: a.sonido !== false, tema: a.tema === "noche" ? "noche" : "dia", unidad: a.unidad === "lb" ? "lb" : "kg" };
 };
 const U = () => aj().unidad;
 const peso = kg => `${fmt(C.aUnidad(kg, U()))} ${U()}`;
@@ -302,8 +302,36 @@ function marcarSerie(i, j) {
 }
 
 /* ---------- descanso ---------- */
+/* Sonido de fin de descanso. El audio se prepara al tocar ✓ (el móvil solo deja
+   sonar si antes has tocado la pantalla). En iPhone se pide modo «playback» para
+   que suene aunque tenga el interruptor de silencio puesto. */
+let audio = null;
+function prepararSonido() {
+  if (!aj().sonido) return;
+  try {
+    if (navigator.audioSession) navigator.audioSession.type = "playback";
+    if (!audio) audio = new (window.AudioContext || window.webkitAudioContext)();
+    if (audio.state === "suspended") audio.resume();
+  } catch (e) {}
+}
+function pitido() {
+  if (!aj().sonido || !audio) return;
+  try {
+    const t0 = audio.currentTime + 0.05;
+    [0, 0.25, 0.5].forEach((d, k) => {
+      const o = audio.createOscillator(), g = audio.createGain();
+      o.type = "square"; o.frequency.value = k === 2 ? 1320 : 880;
+      g.gain.setValueAtTime(0.0001, t0 + d);
+      g.gain.exponentialRampToValueAtTime(0.25, t0 + d + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + d + (k === 2 ? 0.4 : 0.18));
+      o.connect(g).connect(audio.destination);
+      o.start(t0 + d); o.stop(t0 + d + 0.45);
+    });
+  } catch (e) {}
+}
 let tDescanso = null;
 function empezarDescanso() {
+  prepararSonido();
   const seg = aj().descanso;
   S.descanso = { fin: Date.now() + seg * 1000, total: seg };
   clearInterval(tDescanso);
@@ -320,6 +348,7 @@ function pintarDescanso() {
     if (!d.avisado) {
       d.avisado = true;
       if (navigator.vibrate) navigator.vibrate([400, 150, 400, 150, 400]);
+      pitido();
       setTimeout(() => { if (S.descanso === d) { S.descanso = null; clearInterval(tDescanso); pintarDescanso(); } }, 4000);
     }
     capa.innerHTML = `<div class="descanso fin"><span class="reloj">¡YA!</span><span class="lucky" style="flex:1;font-size:18px">A por la siguiente serie</span><button class="mini" data-a="finDescanso" aria-label="Cerrar">✕</button></div>`;
@@ -545,8 +574,9 @@ function vAjustes() {
   return cabecera() + `<main>
     <div class="chapa">Ajustes</div>
     <section class="panel">
-      <div class="ajuste"><div><b>Descanso entre series</b><div class="sub">Vibra al acabar</div></div>
+      <div class="ajuste"><div><b>Descanso entre series</b><div class="sub">Vibra y suena al acabar</div></div>
         <div class="fila"><button class="mini" data-a="descanso" data-d="-15" aria-label="Menos">−</button><span class="valor">${m}:${s}</span><button class="mini" data-a="descanso" data-d="15" aria-label="Más">+</button></div></div>
+      <div class="ajuste"><div><b>Sonido al acabar el descanso</b><div class="sub">Pitido con la app abierta</div></div><div class="interruptor"><button class="${a.sonido ? "on" : ""}" data-a="sonido" data-s="1">Sí</button><button class="${a.sonido ? "" : "on"}" data-a="sonido" data-s="0">No</button></div></div>
       <div class="ajuste"><b>Modo</b><div class="interruptor"><button class="${a.tema === "dia" ? "on" : ""}" data-a="tema" data-t="dia">Día</button><button class="${a.tema === "noche" ? "on" : ""}" data-a="tema" data-t="noche">Noche</button></div></div>
       <div class="ajuste"><b>Unidad de peso</b><div class="interruptor"><button class="${a.unidad === "kg" ? "on" : ""}" data-a="unidad" data-u="kg">kg</button><button class="${a.unidad === "lb" ? "on" : ""}" data-a="unidad" data-u="lb">lb</button></div></div>
     </section>
@@ -617,6 +647,7 @@ const acciones = {
   descanso: b => guardarAjustes({ descanso: Math.min(300, Math.max(30, aj().descanso + +b.dataset.d)) }),
   tema: b => { guardarAjustes({ tema: b.dataset.t }); aplicarTema(); },
   unidad: b => guardarAjustes({ unidad: b.dataset.u }),
+  sonido: b => { guardarAjustes({ sonido: b.dataset.s === "1" }); if (b.dataset.s === "1") { prepararSonido(); pitido(); } },
   salir: () => DB.salir()
 };
 document.addEventListener("click", ev => {
