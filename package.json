@@ -1,1 +1,1 @@
-{"name":"vita","private":true,"type":"module"}
+{"name":"forky","private":true,"type":"module","scripts":{"test":"node tests/test_calc.mjs && node tests/test_rutina.mjs"}}

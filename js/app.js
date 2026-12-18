@@ -1,564 +1,688 @@
-/* FORKY — base de la app: entrada con Google, sincronización, pestañas,
-   tema y copia de seguridad.
-   Cada pestaña vive en su módulo: hoy.js (portada), entreno.js (Entreno y
-   Progreso) y nube.js (copia en Google Drive). */
+/* FORKY — la app entera (versión 2, rediseño «juguete espacial»).
+   Pantallas: Hoy · Entreno (se abre desde Hoy) · Rutina · Progreso · Ajustes.
+   Datos en Firebase con tu cuenta de Google. Para probar sin Firebase:
+   sirve la carpeta y abre localhost:8765/?local&demo */
 
-import { APP_VERSION, ajustesPorDefecto, hoyISO, edadEn } from "./model.js";
-import { RUTINA_ID, rutinaParaCargar } from "./rutina-pdf.js";
-import { crearCopia, esCopia, descargar } from "./backup.js";
-import { icon, logo, logoCarga } from "./icons.js";
-import * as EN from "./entreno.js";
-import * as HY from "./hoy.js";
-import * as NB from "./nube.js";
-import * as HJ from "./hoja.js";
-import { GOOGLE_CLIENT_ID, firebaseConfig } from "./config.js";
+import * as C from "./calc.js";
+import { rutinaParaCargar, RUTINA_ID } from "./rutina-pdf.js";
 
-/* Modo local (solo en localhost con ?local): datos en memoria, sin Firebase.
-   Sirve para probar la interfaz; nunca se usa en la app publicada. */
-const MODO_LOCAL = location.hostname === "localhost" && new URLSearchParams(location.search).has("local");
-const DB = MODO_LOCAL ? await import("./db-local.js") : await import("./db.js");
-const DR = MODO_LOCAL ? await import("./drive-local.js") : await import("./drive.js");
+export const VERSION = "2.0.1";
+const LOCAL = new URLSearchParams(location.search).has("local");
+const DB = await import(LOCAL ? "./db-local.js" : "./db.js");
 
-/* Tiempos de arranque (ms desde que se abre la página), para ver en Ajustes dónde se va el tiempo.
-   Se guarda el último de este dispositivo (solo aquí, no se sincroniza). */
-const ARRANQUE = { pagina: Math.round(performance.now()) };
-let arranqueAnterior = null;
-try { arranqueAnterior = JSON.parse(localStorage.getItem("forky:arranque") || "null"); } catch {}
-function marca(k) {
-  if (k in ARRANQUE) return;
-  ARRANQUE[k] = Math.round(performance.now());
-  if (k === "servidor") try { localStorage.setItem("forky:arranque", JSON.stringify({ ...ARRANQUE, fecha: new Date().toISOString(), version: APP_VERSION })); } catch {}
-}
-window.__forkyArranque = ARRANQUE;
-
+/* ---------- estado ---------- */
 const S = {
-  user: null, ajustes: null,
-  ejercicios: [], sesiones: [], planes: [], errorPlanes: null,
-  pendiente: {}, online: navigator.onLine,
-  tab: "hoy", importacion: null, persistente: null, cargado: false
+  user: null, ajustesRaw: null, ejercicios: [], sesiones: [], planes: [],
+  servidor: {}, pendiente: false,
+  vista: "hoy",            // hoy | entreno | rutina | dia | progreso | ajustes
+  trabajo: null,           // la sesión que estás haciendo (copia de trabajo)
+  borrador: null,          // el día de la rutina que estás editando { i, dia }
+  prog: { modo: "graficas", ej: null },
+  descanso: null,          // { fin, total }
+  hoja: null,              // ventana abierta: { tipo, ... }
+  repintar: false
 };
-const TABS = [
-  { id: "hoy", label: "Hoy" }, { id: "entreno", label: "Entreno" },
-  { id: "progreso", label: "Progreso" }, { id: "ajustes", label: "Ajustes" }
-];
-{ const h = location.hash.slice(1); if (TABS.some(t => t.id === h)) S.tab = h; }
-const $ = id => document.getElementById(id);
+const $app = document.getElementById("app");
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const nf = (n, d = 0) => Number(n).toLocaleString("es-ES", { minimumFractionDigits: d, maximumFractionDigits: d });
-const fecha = iso => new Date(iso + "T00:00:00").toLocaleDateString("es-ES", { weekday: "short", day: "numeric", month: "short" });
-const diasDesde = iso => Math.floor((new Date(hoyISO() + "T00:00:00") - new Date(iso + "T00:00:00")) / 86400000);
+const fmt = (n, d = 1) => n == null ? "" : Number(n).toLocaleString("es-ES", { maximumFractionDigits: d, useGrouping: "always" });
+const fechaLarga = iso => C.deISO(iso).toLocaleDateString("es-ES", { weekday: "short", day: "numeric", month: "short" }).replace(/\./g, "").replace(",", "");
+const LETRAS = ["L", "M", "X", "J", "V", "S", "D"];
+const NOMBRES_DIA = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"];
 
-/* ---------- tema ---------- */
-function temaActual() {
-  if (S.ajustes && S.ajustes.app && S.ajustes.app.tema) return S.ajustes.app.tema;
-  try { return localStorage.getItem("forky:tema") || "oscuro"; } catch { return "oscuro"; }
+/* ---------- ajustes ---------- */
+const aj = () => {
+  const a = S.ajustesRaw || {};
+  const viejo = a.entreno && a.entreno.descansoMin ? a.entreno.descansoMin * 60 : null;
+  return { descanso: a.descanso ?? viejo ?? 90, sonido: a.sonido !== false, tema: a.tema === "noche" ? "noche" : "dia", unidad: a.unidad === "lb" ? "lb" : "kg" };
+};
+const U = () => aj().unidad;
+const peso = kg => `${fmt(C.aUnidad(kg, U()))} ${U()}`;
+function guardarAjustes(cambios) {
+  S.ajustesRaw = { ...(S.ajustesRaw || {}), schema: 2, ...cambios };
+  pintar();
+  return DB.guardarAjustes(S.user.uid, S.ajustesRaw).catch(fallo);
 }
 function aplicarTema() {
-  const t = temaActual();
+  const t = aj().tema;
   document.documentElement.dataset.theme = t;
-  try { localStorage.setItem("forky:tema", t); } catch {}
+  try { localStorage.setItem("forky:tema", t); } catch (e) {}
   const m = document.querySelector('meta[name="theme-color"]');
-  if (m) m.content = t === "claro" ? "#EEF1F8" : "#04040C";
-}
-function cambiarTema(t) {
-  if (!S.ajustes) return;
-  S.ajustes.app.tema = t; aplicarTema(); render(true);
-  DB.guardarAjustes(S.user.uid, S.ajustes).catch(err => toast("No se pudo guardar el tema: " + err.message));
+  if (m) m.content = t === "noche" ? "#1A1450" : "#6FC4FF";
 }
 
-/* ---------- avisos breves ---------- */
-let toastT = null;
-function toast(msg, ms = 2600, tipo = "") {
-  if (!$("toast")) return;
-  $("toast").innerHTML = tipo === "rec"
-    ? `<div class="toast rec" role="status">${icon("trofeo", 22)}<span>${esc(msg)}</span></div>`
-    : `<div class="toast" role="status">${esc(msg)}</div>`;
-  clearTimeout(toastT); toastT = setTimeout(() => { $("toast").innerHTML = ""; }, ms);
-}
+/* ---------- datos ---------- */
+const plan = () => S.planes.find(p => p.id === RUTINA_ID) || S.planes[0] || null;
+const diaDe = fecha => { const p = plan(); return p ? p.dias[C.diaSemana(fecha)] : null; };
+const ejPorId = id => S.ejercicios.find(e => e.id === id);
+const nombreEj = id => (ejPorId(id) || {}).nombre || "Ejercicio borrado";
+const sesionDe = fecha => S.sesiones.find(s => s.fecha === fecha);
 
-/* ---------- cálculos que usa la portada ---------- */
-const hayDatos = () => S.sesiones.length + S.ejercicios.length + (S.planes || []).length > 0;
-function copiaPendiente() {
-  if (!hayDatos()) return false;
-  const u = S.ajustes.app.ultimaCopia;
-  return !u || diasDesde(u) >= (S.ajustes.app.recordatorioCopiaDias || 15);
-}
-function estadoSync() {
-  if (!S.online) return { txt: "Sin conexión", col: "var(--warn)", ico: "nube" };
-  if (Object.values(S.pendiente).some(Boolean)) return { txt: "Sincronizando", col: "var(--acc)", ico: "nube" };
-  return { txt: "Sincronizado", col: "var(--ok)", ico: "sync" };
-}
+function fallo(e) { console.error(e); toast("No se ha podido guardar. Se reintentará al volver la conexión."); }
 
-/* ---------- pantallas ---------- */
-/* Botón oficial de Google (Google Identity Services): entra sin ventanas
-   emergentes ni redirecciones, que en el móvil pueden quedarse colgadas. */
-let gisListo = null;
-function cargarGIS() {
-  if (gisListo) return gisListo;
-  gisListo = new Promise((res, rej) => {
-    const s = document.createElement("script");
-    s.src = "https://accounts.google.com/gsi/client"; s.async = true;
-    s.onload = () => {
-      window.google.accounts.id.initialize({
-        client_id: GOOGLE_CLIENT_ID,
-        callback: r => DB.entrarConToken(r.credential).catch(e => pantallaLogin(mensajeError(e)))
-      });
-      res();
-    };
-    s.onerror = () => { gisListo = null; rej(new Error("No se pudo cargar el botón de Google.")); };
-    document.head.appendChild(s);
-  });
-  return gisListo;
-}
-
-function pantallaLogin(error, nota) {
-  const conGIS = !!GOOGLE_CLIENT_ID && !MODO_LOCAL;
-  document.body.innerHTML = `
-  <div class="login">
-    ${logo(120)}
-    <div class="brand-name">FORKY</div>
-    <p>Tu registro de fuerza: pesos por máquina, descansos, sesiones y progreso, sincronizado entre el móvil y el ordenador.</p>
-    ${conGIS ? `<div id="gbtn" class="gbtn"></div>` : ""}
-    <button class="btn ${conGIS ? "" : "primary"}" id="entrar">${conGIS ? "Otra forma: ventana de Google" : "Entrar con Google"}</button>
-    ${error ? `<p class="err">${esc(error)}</p>` : ""}
-    ${nota ? `<p class="muted">${esc(nota)}</p>` : ""}
-    <p class="muted">v${APP_VERSION}${MODO_LOCAL ? " · modo local de prueba" : ""}</p>
-  </div>
-  <div id="update"></div>
-  <div id="toast"></div>`;
-  pintarAvisoVersion();
-  if (conGIS) cargarGIS().then(() => {
-    const host = $("gbtn"); if (!host) return;
-    window.google.accounts.id.renderButton(host, {
-      type: "standard", theme: temaActual() === "claro" ? "outline" : "filled_black",
-      size: "large", text: "continue_with", shape: "pill", locale: "es", width: 280
-    });
-  }).catch(e => { const h = $("gbtn"); if (h) h.innerHTML = `<p class="err">${esc(e.message)}</p>`; });
-
-  $("entrar").onclick = async () => {
-    const b = $("entrar"); b.disabled = true;
-    // Si vuelves de la ventana de Google y no ha entrado en unos segundos,
-    // se libera el botón en vez de dejarlo pulsado sin hacer nada.
-    const vigia = () => {
-      if (document.hidden) return;
-      setTimeout(() => {
-        if (S.user || !$("entrar") || !$("entrar").disabled) return;
-        document.removeEventListener("visibilitychange", vigia);
-        pantallaLogin(null, conGIS
-          ? "La ventana de Google no ha devuelto el control. Usa el botón «Continuar con Google» de arriba."
-          : "La ventana de Google no ha devuelto el control. Vuelve a intentarlo; si se repite, avísame qué navegador usas.");
-      }, 6000);
-    };
-    document.addEventListener("visibilitychange", vigia);
-    try { await DB.entrar(); }
-    catch (e) { document.removeEventListener("visibilitychange", vigia); pantallaLogin(mensajeError(e)); }
+let tGuardar = null;
+function guardarTrabajo(ya = false) {
+  clearTimeout(tGuardar);
+  const ses = S.trabajo; if (!ses) return;
+  const hacer = () => {
+    const i = S.sesiones.findIndex(s => s.fecha === ses.fecha);
+    const copia = JSON.parse(JSON.stringify(ses));
+    if (i >= 0) S.sesiones[i] = copia; else S.sesiones.push(copia);
+    DB.guardarDoc(S.user.uid, "sesiones", ses.fecha, copia).catch(fallo);
   };
-}
-function mensajeError(e) {
-  const c = e && e.code;
-  if (c === "auth/popup-closed-by-user" || c === "auth/cancelled-popup-request") return "Has cerrado la ventana de Google antes de terminar.";
-  if (c === "auth/unauthorized-domain") return "Este dominio no está autorizado en Firebase (Authentication → Configuración → Dominios autorizados).";
-  if (c === "auth/network-request-failed") return "No hay conexión. La primera entrada necesita internet.";
-  if (c === "permission-denied") return "Firebase ha rechazado el acceso. Revisa que entras con tu cuenta y que las reglas de Firestore están publicadas.";
-  if (c === "auth/invalid-credential") return "Google ha dado un acceso que Firebase no acepta. Revisa que el ID de cliente web de js/config.js es el de tu proyecto de Firebase.";
-  return ((e && e.message) || "Error desconocido") + (c ? ` (${c})` : "");
+  if (ya) hacer(); else tGuardar = setTimeout(hacer, 600);
 }
 
-function esqueleto() {
-  document.body.innerHTML = `
-  <div class="app">
-    <header class="top">
-      <div class="brand">${logo(30)}<span class="brand-name">FORKY</span></div>
-      <div class="top-actions">
-        <span class="chip" id="sync"></span>
-        <button class="icon-btn" id="tema" aria-label="Cambiar entre tema claro y oscuro"></button>
-      </div>
-    </header>
-    <nav class="tabs" id="tabs" aria-label="Secciones"></nav>
-    <main id="main"></main>
-  </div>
-  <div id="rest"></div>
-  <div id="hoja"></div>
-  <div id="update"></div>
-  <div id="toast"></div>`;
-  $("tema").onclick = () => cambiarTema(temaActual() === "claro" ? "oscuro" : "claro");
-  pintarAvisoVersion();
-}
-
-/* Mientras escribes en un campo de la pantalla, los repintados que llegan de
-   la sincronización esperan a que salgas del campo, para no perder el foco. */
-let renderPendiente = false;
-function escribiendo() {
-  const a = document.activeElement;
-  return !!(a && a.closest && a.closest("#main") && (a.matches("textarea, select") ||
-    (a.matches("input") && !["checkbox", "radio", "date", "file", "submit", "button"].includes(a.type))));
-}
-document.addEventListener("focusout", () => setTimeout(() => {
-  if (renderPendiente && !escribiendo()) render(true);
-}, 0));
-
-/* Apartados plegables: cada tarjeta con título se pliega tocando el título.
-   Se recuerda en este dispositivo (el móvil y el ordenador pueden tener
-   distinto gusto). data-plegada="1" = plegada por defecto. */
-let plegado = {};
-try { plegado = JSON.parse(localStorage.getItem("forky:plegado") || "{}") || {}; } catch { plegado = {}; }
-function aplicarPlegables() {
-  document.querySelectorAll("#main .card:not(.accent)").forEach(card => {
-    const t = card.firstElementChild;
-    if (!t || !t.classList.contains("card-title")) return;
-    const clave = S.tab + ":" + (card.dataset.sec || t.textContent.trim());
-    const cerrada = clave in plegado ? plegado[clave] : card.dataset.plegada === "1";
-    card.dataset.clave = clave;
-    card.classList.add("plegable");
-    card.classList.toggle("plegada", cerrada);
-    t.setAttribute("role", "button"); t.tabIndex = 0;
-    t.setAttribute("aria-expanded", String(!cerrada));
-  });
-}
-function alternarPlegable(t) {
-  const card = t.parentElement, cerrada = !card.classList.contains("plegada");
-  card.classList.toggle("plegada", cerrada);
-  t.setAttribute("aria-expanded", String(!cerrada));
-  plegado[card.dataset.clave] = cerrada;
-  try { localStorage.setItem("forky:plegado", JSON.stringify(plegado)); } catch {}
-}
-document.addEventListener("keydown", e => {
-  const t = e.target.closest && e.target.closest(".plegable > .card-title");
-  if (t && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); alternarPlegable(t); }
-});
-
-/* Si la app sigue abierta al pasar la medianoche, las pantallas que estaban
-   en «hoy» pasan al día nuevo en vez de quedarse en el de ayer. */
-let ultimoHoy = hoyISO();
-function comprobarDia() {
-  const hoy = hoyISO();
-  if (hoy === ultimoHoy) return false;
-  EN.nuevoDia(ultimoHoy, hoy);
-  ultimoHoy = hoy;
-  return true;
-}
-document.addEventListener("visibilitychange", () => { if (!document.hidden && S.cargado && comprobarDia()) render(true); });
-
-/* Con el teclado del móvil abierto, las hojas inferiores suben por encima de él
-   (Chrome en Android no redimensiona la página al abrir el teclado). */
-if (window.visualViewport) {
-  const vv = window.visualViewport;
-  const ajustarTeclado = () => {
-    const k = Math.max(0, window.innerHeight - vv.height - vv.offsetTop);
-    document.documentElement.style.setProperty("--teclado", (k > 80 ? Math.round(k) : 0) + "px");
-  };
-  vv.addEventListener("resize", ajustarTeclado); vv.addEventListener("scroll", ajustarTeclado);
-}
-
-function render(forzar = false) {
-  if (!forzar && S.cargado && escribiendo()) { renderPendiente = true; return; }
-  comprobarDia();
-  renderPendiente = false;
-  if (!$("main")) esqueleto();
-  aplicarTema();
-  const sy = estadoSync();
-  $("sync").innerHTML = `${icon(sy.ico, 16, sy.col)}${sy.txt}`;
-  $("tema").innerHTML = icon(temaActual() === "claro" ? "luna" : "sol", 20);
-  $("tabs").innerHTML = TABS.map(t => `<button class="tab" data-tab="${t.id}" ${S.tab === t.id ? 'aria-current="page"' : ""}>${icon(t.id, 24)}<span>${t.label}</span></button>`).join("");
-  const vista = { hoy: vHoy, entreno: vEntreno, progreso: vProgreso, ajustes: vAjustes }[S.tab] || vHoy;
-  if (S.cargado) $("main").innerHTML = vista();
-  else if (!$("main").querySelector(".cargando")) $("main").innerHTML = logoCarga(96);   // sin reiniciar la animación en cada aviso
-  aplicarPlegables();
-}
-
-function vHoy() {
-  const out = [`<div class="label">Hoy · ${esc(fecha(hoyISO()))}</div>`];
-  out.push(NB.avisoHoy());
-  if (copiaPendiente() && !NB.usaDrive()) {
-    const u = S.ajustes.app.ultimaCopia;
-    out.push(`<div class="notice">${icon("aviso", 20, "var(--warn)")}<div style="flex:1">
-      <div>${u ? `Han pasado ${diasDesde(u)} días desde tu última copia descargada.` : "Aún no has descargado ninguna copia de seguridad."}</div>
-      <div class="muted">Tus datos están en la nube, pero una copia en Drive o en el ordenador es la red de seguridad.</div>
-      <div class="btn-row" style="margin-top:8px"><button class="btn primary" data-act="drive-copia">Guardar en Drive</button><button class="btn" data-act="copia">Descargar copia</button></div></div></div>`);
-  }
-  if (!hayDatos()) {
-    out.push(`<div class="card accent"><p class="card-title">Empieza aquí</p>
-      <p style="margin:0">Todavía no hay datos. Crea tus máquinas y registra tu primera sesión, o restaura una copia en <b>Ajustes → Datos y copias</b>.</p>
-      <div class="btn-row"><button class="btn primary" data-hoy="registrar">Registrar mi primer entreno</button><button class="btn" data-tab="ajustes">Ir a Ajustes</button></div></div>`);
-    return out.join("");
-  }
-  out.push(HY.vista());
-  return out.join("");
-}
-
-const vEntreno = () => EN.vista("entreno");
-const vProgreso = () => EN.vista("progreso");
-
-function vAjustes() {
-  const a = S.ajustes, p = a.perfil, sy = estadoSync();
-  const imp = S.importacion;
-  return `<div class="label">Ajustes</div>
-  <div class="card"><p class="card-title">Cuenta</p>
-    <div class="row"><span>Google</span><span>${esc(S.user.email || "")}</span></div>
-    <div class="row"><span>Sincronización</span><span style="color:${sy.col}">${sy.txt}</span></div>
-    <div class="row"><span>Almacenamiento local</span><span>${S.persistente === null ? "—" : S.persistente ? "Persistente" : "Normal (el navegador podría liberarlo)"}</span></div>
-    <div class="btn-row"><button class="btn" data-act="salir">Cerrar sesión</button></div>
-  </div>
-  <div class="card"><p class="card-title">Tema</p>
-    <div class="seg">
-      <button data-tema="oscuro" aria-pressed="${temaActual() !== "claro"}">Neón oscuro</button>
-      <button data-tema="claro" aria-pressed="${temaActual() === "claro"}">Claro</button>
-    </div>
-  </div>
-  <form class="card" id="cuerpo"><p class="card-title">Perfil</p>
-    <div class="grid2">
-      <label class="campo">Fecha de nacimiento<input type="date" name="nacimiento" value="${esc(p.nacimiento || "")}" max="${hoyISO()}"></label>
-      <label class="campo">Sexo<select name="sexo">
-        <option value="" ${!p.sexo ? "selected" : ""}>—</option>
-        <option value="hombre" ${p.sexo === "hombre" ? "selected" : ""}>Hombre</option>
-        <option value="mujer" ${p.sexo === "mujer" ? "selected" : ""}>Mujer</option></select></label>
-      <label class="campo">Altura (cm)<input type="number" name="altura" inputmode="numeric" min="100" max="230" value="${p.altura ?? ""}"></label>
-      <label class="campo">Peso corporal (kg)<input type="number" name="peso" inputmode="decimal" step="0.1" min="30" max="250" value="${p.peso ?? ""}"></label>
-    </div>
-    <p class="muted" style="margin:0">Edad: ${edadEn(p.nacimiento) ?? "—"} años.</p>
-    <div class="btn-row"><button class="btn primary" type="submit">Guardar datos</button></div>
-  </form>
-  ${EN.vAjustes()}
-  ${NB.vAjustes()}
-  <div class="card"><p class="card-title">Datos y copias</p>
-    <div class="row"><span>Última copia descargada</span><span>${a.app.ultimaCopia ? esc(fecha(a.app.ultimaCopia)) : "nunca"}</span></div>
-    <div class="btn-row">
-      <button class="btn primary" data-act="copia">Descargar copia</button>
-      <label class="btn" for="archivos">Restaurar una copia</label>
-    </div>
-    <input type="file" id="archivos" class="hide" accept=".json,application/json">
-    <p class="muted" style="margin:0">Restaurar sustituye todo lo que hay en FORKY por lo de la copia. Antes se descarga sola una copia de lo actual.</p>
-    ${imp ? vistaImportacion(imp) : ""}
-  </div>
-  <p class="muted" style="text-align:center">FORKY v${APP_VERSION}${MODO_LOCAL ? " · modo local" : ""}</p>
-  ${textoArranque()}`;
-}
-/* «Arranque: Firebase 0,4 s · sesión 0,6 s · tus datos 0,9 s · servidor 1,8 s» (este dispositivo) */
-const seg = ms => `${nf(ms / 1000, 1)} s`;
-function lineaArranque(t) {
-  return [["firebase", "Firebase"], ["sesion", "sesión"], ["datos", "tus datos"], ["servidor", "servidor"]]
-    .filter(([k]) => Number.isFinite(t[k])).map(([k, n]) => `${n} ${seg(t[k])}`).join(" · ");
-}
-function textoArranque() {
-  const ahora = lineaArranque(ARRANQUE);
-  if (!ahora) return "";
-  const ant = arranqueAnterior && lineaArranque(arranqueAnterior);
-  return `<p class="muted" style="text-align:center;font-size:13px;margin-top:-6px">Arranque en este dispositivo: ${esc(ahora)}${ARRANQUE.servidor ? "" : " · servidor: esperando…"}${ant ? `<br>Anterior (${esc(fecha(arranqueAnterior.fecha.slice(0, 10)))}): ${esc(ant)}` : ""}</p>`;
-}
-
-function vistaImportacion(imp) {
-  const d = imp.datos;
-  return `<div class="card accent" style="margin-top:6px"><p class="card-title">Restaurar copia</p>
-    <div class="grid2">
-      <div class="stat"><b>${d.sesiones.length}</b><span>sesiones</span></div>
-      <div class="stat"><b>${d.ejercicios.length}</b><span>máquinas y ejercicios</span></div>
-      <div class="stat"><b>${(d.planes || []).length}</b><span>planes de semana</span></div>
-    </div>
-    ${(imp.avisos || []).length ? `<ul class="list">${imp.avisos.map(x => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}
-    ${hayDatos() ? `<div class="notice">${icon("aviso", 20, "var(--warn)")}<span>Sustituye <b>todos</b> los datos que hay ahora en FORKY, en el móvil y en el ordenador. Antes de hacerlo se descargará sola una copia de lo actual.</span></div>
-      <label class="campo">Para confirmar, escribe SUSTITUIR<input id="imp-conf" autocomplete="off" autocapitalize="characters" spellcheck="false"></label>` : ""}
-    <div class="btn-row"><button class="btn primary" data-act="importar" ${hayDatos() ? "disabled" : ""}>Restaurar</button><button class="btn" data-act="cancelar-imp">Cancelar</button></div>
-  </div>`;
-}
-
-/* ---------- acciones ---------- */
-async function leerArchivos(files) {
-  const f = files[0];
-  const j = await f.text().then(t => { try { return JSON.parse(t); } catch { throw new Error(`«${f.name}» no es un JSON válido.`); } });
-  if (!esCopia(j)) throw new Error("Ese archivo no es una copia de FORKY.");
-  S.importacion = { datos: j.datos, avisos: [`Copia del ${j.exportado.slice(0, 10)} (v${j.version_app}).`] };
-  render();
-}
-
-async function importar() {
-  const d = S.importacion.datos;
-  if (hayDatos()) {
-    const c = $("imp-conf");
-    if (!c || c.value.trim().toUpperCase() !== "SUSTITUIR") { toast("Escribe SUSTITUIR para confirmar."); return; }
-    EN.guardarYa();
-    descargar(crearCopia(S), `forky-copia-antes-de-restaurar-${hoyISO()}.json`);
-  }
-  // Copias anteriores a los planes, o planes no disponibles: los planes actuales no se tocan
-  if (!d.planes || S.errorPlanes) delete d.planes;
-  // El tema y la fecha de la última copia son de este uso, no de la copia antigua
-  d.ajustes.app = { ...d.ajustes.app, tema: temaActual(), ultimaCopia: S.ajustes.app.ultimaCopia };
-  const existentes = { ejercicios: S.ejercicios.map(x => x.id), sesiones: S.sesiones.map(x => x.fecha) };
-  if (d.planes) existentes.planes = S.planes.map(x => x.id);
-  const { operaciones, confirmado } = DB.sustituirTodo(S.user.uid, d, existentes);
-  S.importacion = null; render(true);
-  toast(`Restaurando (${operaciones} registros)…`, 4000);
-  const r = await Promise.race([confirmado.then(() => "ok"), new Promise(res => setTimeout(() => res("pendiente"), 10000))])
-    .catch(e => { toast("Error al restaurar: " + mensajeError(e), 6000); return "error"; });
-  if (r === "ok") toast("Copia restaurada y sincronizada.");
-  if (r === "pendiente") toast("Guardado en este dispositivo. Se sincronizará cuando haya conexión.", 5000);
-}
-
-function descargarCopia() {
-  descargar(crearCopia(S));
-  S.ajustes.app.ultimaCopia = hoyISO();
-  DB.guardarAjustes(S.user.uid, S.ajustes).catch(() => {});
-  render(true); toast("Copia descargada. Guárdala en Drive o en el ordenador.");
-}
-
-document.addEventListener("click", e => {
-  const t = e.target.closest("[data-tab]");
-  if (t) { EN.guardarYa(); S.tab = t.dataset.tab; history.replaceState(null, "", "#" + S.tab); render(true); window.scrollTo(0, 0); return; }
-  const pl = e.target.closest(".plegable > .card-title");
-  if (pl) { alternarPlegable(pl); return; }
-  if (HJ.click(e)) return;
-  if (S.cargado && EN.click(e)) return;
-  if (S.cargado && HY.click(e)) return;
-  const tm = e.target.closest("[data-tema]");
-  if (tm) { cambiarTema(tm.dataset.tema); return; }
-  const b = e.target.closest("[data-act]");
-  if (!b) return;
-  const act = b.dataset.act;
-  if (S.cargado && NB.click(b)) return;
-  if (act === "salir") { EN.guardarYa(); DB.salir(); }
-  if (act === "copia") descargarCopia();
-  if (act === "importar") importar();
-  if (act === "cancelar-imp") { S.importacion = null; render(true); }
-});
-document.addEventListener("input", e => {
-  if (e.target.id === "imp-conf") { const b = document.querySelector('[data-act="importar"]'); if (b) b.disabled = e.target.value.trim().toUpperCase() !== "SUSTITUIR"; return; }
-  if (S.cargado) EN.input(e.target);
-});
-document.addEventListener("change", e => {
-  if (S.cargado && EN.change(e.target)) return;
-  if (e.target.id === "archivos" && e.target.files.length)
-    leerArchivos(e.target.files).catch(err => toast(err.message, 5000));
-});
-document.addEventListener("submit", e => {
-  if (S.cargado && EN.submit(e.target)) { e.preventDefault(); return; }
-  if (e.target.id !== "cuerpo") return;
-  e.preventDefault();
-  const f = new FormData(e.target), p = S.ajustes.perfil;
-  const n = k => { const v = parseFloat(String(f.get(k) || "").replace(",", ".")); return Number.isFinite(v) && v > 0 ? v : null; };
-  p.nacimiento = f.get("nacimiento") || null;
-  p.sexo = f.get("sexo") || null;
-  p.altura = n("altura");
-  p.peso = n("peso");
-  DB.guardarAjustes(S.user.uid, S.ajustes).then(() => {}, err => toast("No se pudo guardar: " + mensajeError(err), 5000));
-  render(true); toast("Datos guardados.");
-});
-window.addEventListener("online", () => { S.online = true; if (S.user) render(); });
-window.addEventListener("offline", () => { S.online = false; if (S.user) render(); });
-window.addEventListener("hashchange", () => { const h = location.hash.slice(1); if (TABS.some(t => t.id === h) && h !== S.tab) { S.tab = h; if (S.user) render(); } });
-
-/* ---------- rutina precargada (una vez por cuenta) ---------- */
-/* Solo con datos confirmados por el servidor, para no cargarla dos veces desde
-   dos dispositivos con la caché vacía. No borra ni cambia nada de lo que hay. */
-let cargandoRutina = false;
-function cargarRutina(uid, listo) {
-  if (cargandoRutina || !listo || !S.cargado || !S.ajustes || S.errorPlanes) return;
-  const en = S.ajustes.entreno = S.ajustes.entreno || {};
-  const hechas = en.rutinasCargadas || [];
-  if (hechas.includes(RUTINA_ID)) return;
-  cargandoRutina = true;
-  const yaEsta = S.planes.some(p => p.id === RUTINA_ID);
+/* Carga tu rutina de 4 días la primera vez (solo con datos del servidor, para no pisar nada) */
+async function sembrarRutina() {
+  if (S.planes.length || !S.servidor.planes || !S.servidor.ejercicios || S.sembrando) return;
+  S.sembrando = true;
   const { ejercicios, plan } = rutinaParaCargar(S.ejercicios);
-  const escrituras = [];
-  if (!yaEsta) {
-    if (ejercicios.length) escrituras.push(DB.guardarVarios(uid, "ejercicios", ejercicios.map(e => [e.id, e])));
-    escrituras.push(DB.guardarDoc(uid, "planes", plan.id, plan));
-    if (!en.planActivo) en.planActivo = plan.id;
-  }
-  en.rutinasCargadas = [...hechas, RUTINA_ID];
-  escrituras.push(DB.guardarAjustes(uid, S.ajustes));
-  Promise.all(escrituras).then(() => { if (!yaEsta) toast("Rutina 4 días cargada: la tienes en Entreno › Planificar.", 5000); },
-    e => { cargandoRutina = false; toast("No se pudo cargar la rutina: " + mensajeError(e), 6000); });
+  try {
+    if (ejercicios.length) await DB.guardarVarios(S.user.uid, "ejercicios", ejercicios.map(e => [e.id, e]));
+    await DB.guardarDoc(S.user.uid, "planes", plan.id, plan);
+  } catch (e) { fallo(e); }
 }
 
 /* ---------- arranque ---------- */
-let pararEscucha = null;
-async function arrancar() {
-  aplicarTema();
-  if (!MODO_LOCAL && !firebaseConfig.apiKey) {
-    pantallaLogin("Falta configurar Firebase: rellena js/config.js con los datos de tu proyecto (ver LEEME).");
-    return;
-  }
-  try { await DB.iniciarFirebase(); marca("firebase"); }
-  catch (e) {
-    pantallaLogin("No se pudo cargar Firebase. La primera vez la app necesita conexión a internet.");
-    return;
-  }
-  DB.resultadoRedireccion().catch(e => { if (!S.user) pantallaLogin(mensajeError(e)); });
-  DB.alCambiarUsuario(user => {
-    marca("sesion");
-    if (pararEscucha) { pararEscucha(); pararEscucha = null; }
-    if (!user) { S.user = null; pantallaLogin(); return; }
-    S.user = user; S.cargado = false; cargandoRutina = false; esqueleto(); render(); DR.preparar();
-    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().then(v => { S.persistente = v; }).catch(() => {});
-    const recibidos = new Set(), delServidor = new Set();
-    const rutinaLista = () => ["ajustes", "ejercicios", "planes"].every(c => delServidor.has(c));
-    pararEscucha = DB.escuchar(user.uid, (nombre, valor, pendiente, desdeCache, error) => {
-      if (nombre === "planes") {   // colección nueva: no cuenta para «cargado» y, si falla, la app sigue
-        S.planes = valor || []; S.errorPlanes = error ? mensajeError(error) : null; S.pendiente.planes = pendiente;
-        if (!desdeCache && !error) delServidor.add("planes");
-        cargarRutina(user.uid, rutinaLista());
-        if (S.cargado) render(); return;
-      }
-      S.pendiente[nombre] = pendiente;
-      if (!desdeCache) delServidor.add(nombre);
-      if (nombre === "ajustes") {
-        S.ajustes = valor || null;
-        // Apartados que llegaron en versiones posteriores: valores por defecto (se guardan al cambiar Ajustes)
-        // Primera vez de verdad (el servidor confirma que no hay ajustes): ajustes iniciales.
-        // Si el aviso viene de la caché del dispositivo, se espera al servidor.
-        if (!valor && !recibidos.has("ajustes") && !desdeCache) {
-          S.ajustes = ajustesPorDefecto(); S.ajustes.app.tema = temaActual();
-          DB.guardarAjustes(user.uid, S.ajustes).catch(e => toast(mensajeError(e), 6000));
-        }
-      } else if (nombre === "sesiones" && EN.editando()) { /* hay una serie sin guardar: llegará en el siguiente aviso */ }
-      else S[nombre] = valor;
-      recibidos.add(nombre);
-      S.cargado = recibidos.size >= 3 && !!S.ajustes;
-      if (S.cargado) { marca("datos"); if (["ajustes", "ejercicios", "sesiones"].every(c => delServidor.has(c))) marca("servidor"); }
-      cargarRutina(user.uid, rutinaLista());
-      render();
-    }, e => pantallaLogin(mensajeError(e)));
+async function iniciar() {
+  try { await DB.iniciarFirebase(); }
+  catch (e) { $app.innerHTML = `<div class="entrada"><p class="panel liso">No se ha podido conectar. Revisa la conexión y vuelve a abrir FORKY.</p></div>`; return; }
+  if (!LOCAL && DB.resultadoRedireccion) DB.resultadoRedireccion().catch(() => {});
+  let quitar = null;
+  DB.alCambiarUsuario(u => {
+    if (quitar) { quitar(); quitar = null; }
+    S.user = u;
+    if (!u) { pintarEntrada(); return; }
+    S.ejercicios = []; S.sesiones = []; S.planes = []; S.servidor = {}; S.ajustesRaw = null; S.cargado = false;
+    $app.innerHTML = `<div class="cargando"><img src="icons/icon.svg" alt="Cargando"></div>`;
+    quitar = DB.escuchar(u.uid, (nombre, valor, pendiente, cache) => {
+      if (nombre === "ajustes") S.ajustesRaw = valor; else S[nombre] = valor || [];
+      if (!cache) S.servidor[nombre] = true;
+      S.pendiente = !!pendiente;
+      S.cargado = true;
+      aplicarTema();
+      sembrarRutina();
+      pintarSiSePuede();
+    }, e => { console.error(e); toast("Error al leer tus datos: " + (e.code || e.message)); });
   });
 }
 
-/* Service worker y versiones nuevas:
-   - Al abrir la app, si ya hay una versión nueva descargada, se aplica sola
-     (lo hace también index.html, que siempre llega fresco de la red).
-   - Si la versión nueva llega con la app abierta, aparece «Actualizar» y el
-     aviso se mantiene aunque cambies de pestaña o se repinte la pantalla. */
-let swNuevo = null;
-function pintarAvisoVersion() {
-  const host = $("update"); if (!host) return;
-  host.innerHTML = swNuevo ? `<div class="aviso-version" role="status">${icon("sync", 20, "var(--acc)")}<span>Hay una versión nueva de FORKY</span><button class="btn primary sm" id="actualizar">Actualizar</button></div>` : "";
-  const b = $("actualizar");
-  if (b) b.onclick = () => { EN.guardarYa(); b.disabled = true; swNuevo.postMessage("activar"); };
-}
-if ("serviceWorker" in navigator && location.protocol.startsWith("http") && !MODO_LOCAL) {
-  navigator.serviceWorker.register("sw.js").then(reg => {
-    if (reg.waiting && navigator.serviceWorker.controller) { reg.waiting.postMessage("activar"); return; }
-    reg.addEventListener("updatefound", () => {
-      const w = reg.installing;
-      w && w.addEventListener("statechange", () => {
-        if (w.state === "installed" && navigator.serviceWorker.controller) { swNuevo = w; pintarAvisoVersion(); }
-      });
-    });
-    // Una PWA puede quedarse abierta días: al volver a ella, se busca versión nueva
-    document.addEventListener("visibilitychange", () => { if (!document.hidden) reg.update().catch(() => {}); });
-  }).catch(() => {});
-  // Solo se recarga si ya había una versión controlando la página: la primera
-  // instalación (dispositivo nuevo) no debe recargar en mitad del inicio de sesión.
-  let recargado = false;
-  const habiaControlador = !!navigator.serviceWorker.controller;
-  navigator.serviceWorker.addEventListener("controllerchange", () => { if (habiaControlador && !recargado) { recargado = true; location.reload(); } });
+function pintarEntrada() {
+  $app.innerHTML = `<div class="entrada">
+    <img src="icons/icon.svg" alt="">
+    <div class="logo">FORKY</div>
+    <div class="panel">
+      <p class="sub" style="margin-bottom:14px">Tus pesos, tus descansos y tus récords, en tu cuenta de Google.</p>
+      <button class="boton" data-a="entrar">Entrar con Google</button>
+    </div>
+  </div>`;
 }
 
-/* Ir a una pestaña; en Ajustes, a un apartado (id) */
-function irA(tab, sub) {
-  S.tab = tab; history.replaceState(null, "", "#" + tab); render(true);
-  const el = tab === "ajustes" && sub ? document.getElementById(sub) : null;
-  if (el) el.scrollIntoView({ block: "start" }); else window.scrollTo(0, 0);
+/* No repinta mientras escribes un peso: se perdería el cursor */
+function pintarSiSePuede() {
+  const f = document.activeElement;
+  if (f && f.tagName === "INPUT" && $app.contains(f)) { S.repintar = true; return; }
+  pintar();
 }
-EN.init({ S, DB, render: () => render(true), toast, esc, nf, fecha, icon, mensajeError, confirmar: HJ.confirmar,
-  tab: () => S.tab, irTab: t => { S.tab = t; history.replaceState(null, "", "#" + t); } });
-HY.init({ S, EN, render: () => render(true), esc, nf, fecha, icon });
-NB.init({ S, DB, DR, EN, render: () => render(true), toast, esc, fecha, icon, mensajeError, crearCopia, irA });
-arrancar();
+document.addEventListener("focusout", () => setTimeout(() => {
+  const f = document.activeElement;
+  if (S.repintar && !(f && f.tagName === "INPUT")) { S.repintar = false; pintar(); }
+}, 0));
+
+/* ---------- pintar ---------- */
+function pintar() {
+  if (!S.user || !S.cargado) return;
+  const vistas = { hoy: vHoy, entreno: vEntreno, rutina: vRutina, dia: vDia, progreso: vProgreso, ajustes: vAjustes };
+  const conPestanas = !["entreno", "dia"].includes(S.vista);
+  const y = window.scrollY;
+  $app.innerHTML = (vistas[S.vista] || vHoy)() + (conPestanas ? pestanas() : "") + pintarHoja();
+  if (S.mismoScroll) window.scrollTo(0, y);
+  S.mismoScroll = false;
+  pintarDescanso();
+}
+const repintar = () => { S.mismoScroll = true; pintar(); };
+function ir(v) { S.vista = v; S.hoja = null; pintar(); window.scrollTo(0, 0); }
+
+function cabecera(titulo, atras) {
+  if (atras) return `<header class="cab"><button class="atras" data-a="${atras}" aria-label="Volver">‹</button><h1>${esc(titulo)}</h1>${estado()}</header>`;
+  return `<header class="cab"><img src="icons/icon.svg" alt=""><span class="logo">FORKY</span>${estado()}</header>`;
+}
+const estado = () => navigator.onLine === false ? `<span class="pill off">Sin conexión</span>`
+  : S.pendiente ? `<span class="pill off">Guardando…</span>` : `<span class="pill">● Guardado</span>`;
+
+const ICON = {
+  hoy: '<path d="M3 11 12 4l9 7v9H3z" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linejoin="round"/>',
+  rutina: '<path d="M2 12h3M19 12h3M5 7v10M19 7v10M8 9v6M16 9v6M8 12h8" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>',
+  progreso: '<path d="M3 20h18M5 16l5-5 4 3 6-7" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>',
+  ajustes: '<circle cx="12" cy="12" r="3.5" fill="none" stroke="currentColor" stroke-width="2.6"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>'
+};
+function pestanas() {
+  const t = [["hoy", "Hoy"], ["rutina", "Rutina"], ["progreso", "Progreso"], ["ajustes", "Ajustes"]];
+  return `<nav class="pestanas">${t.map(([k, n]) => `<button class="${S.vista === k ? "on" : ""}" data-a="ir" data-v="${k}"><i><svg viewBox="0 0 24 24">${ICON[k]}</svg></i>${n.toUpperCase()}</button>`).join("")}</nav>`;
+}
+
+/* Pelota de juguete para los récords (diseño propio) */
+function pelota(cls = "") {
+  return `<svg class="${cls}" viewBox="0 0 100 100" aria-hidden="true"><defs><clipPath id="pc"><circle cx="50" cy="50" r="44"/></clipPath></defs>
+    <circle cx="53" cy="54" r="44" fill="#1E1640"/>
+    <g clip-path="url(#pc)"><rect width="100" height="100" fill="#fff"/>
+      <path d="M0 0h100v30Q50 44 0 30z" fill="#7B4FE0"/><path d="M0 100h100V72Q50 58 0 72z" fill="#7EE04A"/>
+      <path d="M0 30Q50 44 100 30v6Q50 50 0 36z" fill="#3FA9F5"/></g>
+    <circle cx="50" cy="50" r="44" fill="none" stroke="#1E1640" stroke-width="4"/>
+    <path d="M50 37l4.2 8.6 9.4 1.3-6.8 6.6 1.6 9.4L50 58.5l-8.4 4.4 1.6-9.4-6.8-6.6 9.4-1.3z" fill="#3FA9F5" stroke="#1E1640" stroke-width="3" stroke-linejoin="round"/>
+    <path d="M22 26a32 32 0 0 1 18-12" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" opacity=".8"/></svg>`;
+}
+
+/* ---------- HOY ---------- */
+function vHoy() {
+  const hoy = C.hoyISO(), dia = diaDe(hoy), ses = sesionDe(hoy);
+  const r = C.resumenSemana(S.sesiones, hoy), hoyN = C.diaSemana(hoy);
+  let mision;
+  if (ses || (dia && dia.ejercicios.length)) {
+    const total = ses ? C.seriesTotales(ses) : dia.ejercicios.reduce((a, x) => a + x.series, 0);
+    const hechas = ses ? C.seriesHechas(ses) : 0;
+    const terminado = ses && ses.fin;
+    const boton = terminado
+      ? `<button class="boton azul" data-a="resumen" data-f="${hoy}">¡Hecho! Ver resumen</button>
+         <div class="botones" style="margin-top:14px;justify-content:center"><button class="boton2" data-a="empezar">Seguir entrenando</button></div>`
+      : `<button class="boton" data-a="empezar">${ses ? "Seguir entrenando" : "¡Despegamos! A entrenar"}</button>`;
+    mision = `<div class="mision">
+        <div class="anillo" style="--p:${total ? Math.round(hechas / total * 100) : 0}"><div><span><b>${hechas}</b>/${total}<br>series</span></div></div>
+        <div><div class="eti">${terminado ? "Misión cumplida" : "Misión de hoy"}</div><div class="titulo">${esc(ses ? ses.nombreDia : dia.nombre)}</div>
+        <div class="sub">${ses ? `${fmt(C.aUnidad(C.kilos(ses), U()), 0)} ${U()} movidos` : `${dia.ejercicios.length} ejercicios`}</div></div>
+      </div>${boton}`;
+  } else {
+    mision = `<div class="mision">
+        <svg class="descanso-dibujo" viewBox="0 0 100 100" aria-hidden="true"><circle cx="50" cy="50" r="40" fill="#E9E0FF" stroke="#1E1640" stroke-width="4"/><path d="M62 28a24 24 0 1 0 12 32 18 18 0 1 1-12-32z" fill="#7B4FE0" stroke="#1E1640" stroke-width="4" stroke-linejoin="round"/><path d="M30 30l2 5 5 1-4 3 1 5-4-3-4 3 1-5-4-3 5-1z" fill="#7EE04A" stroke="#1E1640" stroke-width="2"/></svg>
+        <div><div class="eti">Hoy</div><div class="titulo">Toca descanso</div><div class="sub">Recarga pilas para el próximo día.</div></div>
+      </div>
+      <div class="botones" style="justify-content:center"><button class="boton2" data-a="elegirDia">Entrenar igualmente</button></div>`;
+  }
+  return cabecera() + `<main>
+    <div class="chapa">Hoy · ${esc(fechaLarga(hoy))}</div>
+    <section class="panel">${mision}</section>
+    <section class="panel">
+      <h3>★ Esta semana</h3>
+      <div class="dias">${LETRAS.map((l, i) => `<div class="dia ${r.dias[i] ? "ok" : ""} ${i === hoyN ? "hoy" : ""}" title="${NOMBRES_DIA[i]}">${l}</div>`).join("")}</div>
+      <div class="datos">
+        <div class="dato"><b>${r.sesiones}</b><span>${r.sesiones === 1 ? "Día entrenado" : "Días entrenados"}</span></div>
+        <div class="dato"><b>${r.series}</b><span>Series</span></div>
+        <div class="dato"><b>${fmt(C.aUnidad(r.kilos, U()), 0)}</b><span>${U()} levantados</span></div>
+        <div class="dato"><b>${r.racha}</b><span>${r.racha === 1 ? "Semana seguida" : "Semanas seguidas"}</span></div>
+      </div>
+    </section>
+  </main>`;
+}
+
+function empezar(diaElegido) {
+  const hoy = C.hoyISO();
+  const existente = sesionDe(hoy);
+  if (existente) {
+    S.trabajo = JSON.parse(JSON.stringify(existente));
+    if (S.trabajo.fin) { S.trabajo.fin = null; guardarTrabajo(true); }
+  } else {
+    const dia = diaElegido !== undefined ? (diaElegido === -1 ? null : plan().dias[diaElegido]) : diaDe(hoy);
+    S.trabajo = C.sesionDesdeDia(dia, hoy);
+    guardarTrabajo(true);
+  }
+  despierto(true);
+  ir("entreno");
+}
+
+/* ---------- ENTRENO ---------- */
+function vEntreno() {
+  const ses = S.trabajo;
+  if (!ses) { S.vista = "hoy"; return vHoy(); }
+  const u = U();
+  const tarjetas = ses.ejercicios.map((e, i) => {
+    const ult = C.ultimaVez(S.sesiones, e.ejercicioId, ses.fecha);
+    const hechas = e.series.filter(C.hecha).length;
+    const series = e.saltado ? "" : `<div class="series">${e.series.map((st, j) => {
+      const ref = ult ? (ult.series[j] || ult.series[ult.series.length - 1]) : null;
+      return `<div class="serie ${C.hecha(st) ? "hecha" : ""}">
+        <span class="n">${j + 1}</span>
+        <label class="campo"><input inputmode="decimal" autocomplete="off" data-i="${i}" data-j="${j}" data-k="peso" value="${st.peso != null ? C.aUnidad(st.peso, u) : ""}" placeholder="${ref ? C.aUnidad(ref.peso, u) : "peso"}" aria-label="Peso serie ${j + 1}"><span>${u}</span></label>
+        <label class="campo"><input inputmode="numeric" autocomplete="off" data-i="${i}" data-j="${j}" data-k="reps" value="${st.reps ?? ""}" placeholder="${ref ? ref.reps : "reps"}" aria-label="Repeticiones serie ${j + 1}"><span>rep</span></label>
+        <button class="check" data-a="check" data-i="${i}" data-j="${j}" aria-label="Marcar serie ${j + 1}">✓</button>
+      </div>`; }).join("")}</div>`;
+    return `<section class="panel ej ${e.saltado ? "saltado" : ""}">
+      <div class="ej-cab"><span class="nombre">${esc(nombreEj(e.ejercicioId))}</span><span class="cuenta ${hechas && hechas === e.series.length ? "lleno" : ""}">${e.saltado ? "Saltado" : `${hechas}/${e.series.length}`}</span></div>
+      <div class="ultima">${ult ? `La última vez (${esc(fechaLarga(ult.fecha))}): ${ult.series.map(s => `<b>${fmt(C.aUnidad(s.peso, u))}×${s.reps}</b>`).join(" · ")}` : "Primera vez: lo que apuntes hoy será tu marca."}</div>
+      ${series}
+      <div class="ej-pie">
+        ${e.saltado ? `<button class="boton2" data-a="saltar" data-i="${i}">Recuperar</button>` : `
+        <button class="boton2" data-a="masSerie" data-i="${i}">+ Serie</button>
+        <button class="boton2" data-a="menosSerie" data-i="${i}" ${e.series.length < 2 ? "disabled" : ""}>− Serie</button>
+        <button class="boton2" data-a="cambiar" data-i="${i}">Cambiar</button>
+        <button class="boton2" data-a="saltar" data-i="${i}">Saltar</button>`}
+      </div>
+    </section>`;
+  }).join("");
+  return cabecera(ses.nombreDia, "salirEntreno") + `<main>
+    ${tarjetas || `<section class="panel liso vacio">Aún no hay ejercicios. Añade el primero.</section>`}
+    <button class="boton morado" data-a="anadirEj">+ Añadir ejercicio</button>
+    <button class="boton" data-a="terminar">Terminar entreno</button>
+  </main>`;
+}
+
+function leerNumero(v) {
+  const n = parseFloat(String(v).replace(",", "."));
+  return isFinite(n) && n >= 0 ? n : null;
+}
+
+$app.addEventListener("input", ev => {
+  const t = ev.target;
+  if (t.dataset.k && S.trabajo) {
+    const st = S.trabajo.ejercicios[+t.dataset.i].series[+t.dataset.j];
+    const n = leerNumero(t.value);
+    st[t.dataset.k] = t.dataset.k === "peso" ? C.aKg(n, U()) : (n == null ? null : Math.round(n));
+    guardarTrabajo();
+  }
+  if (t.dataset.buscar !== undefined && S.hoja) { S.hoja.q = t.value; pintarListaEj(); }
+});
+
+function marcarSerie(i, j) {
+  const ses = S.trabajo, e = ses.ejercicios[i], st = e.series[j];
+  if (C.hecha(st)) { st.hecha = false; guardarTrabajo(true); repintar(); return; }
+  // Si no has escrito nada, se usa lo de la última vez (lo que ves en gris)
+  const ult = C.ultimaVez(S.sesiones, e.ejercicioId, ses.fecha);
+  const ref = ult ? (ult.series[j] || ult.series[ult.series.length - 1]) : null;
+  if (st.peso == null && ref) st.peso = ref.peso;
+  if (st.reps == null && ref) st.reps = ref.reps;
+  if (st.peso == null || !st.reps) { toast("Escribe el peso y las repeticiones"); return; }
+  st.hecha = true;
+  // ¿Récord? Mejor que tu marca de antes de hoy y que las otras series de hoy
+  const antes = C.mejorMarca(S.sesiones.filter(s => s.fecha !== ses.fecha), e.ejercicioId);
+  let tope = antes;
+  e.series.forEach((x, k) => { if (k !== j && C.hecha(x) && C.mejorQue(x, tope)) tope = x; });
+  guardarTrabajo(true);
+  empezarDescanso();
+  repintar();
+  if (antes && C.mejorQue(st, tope)) celebrar(e.ejercicioId, st);
+}
+
+/* ---------- descanso ---------- */
+/* Sonido de fin de descanso. El audio se prepara al tocar ✓ (el móvil solo deja
+   sonar si antes has tocado la pantalla). En iPhone se pide modo «playback» para
+   que suene aunque tenga el interruptor de silencio puesto. */
+let audio = null;
+function prepararSonido() {
+  if (!aj().sonido) return;
+  try {
+    if (navigator.audioSession) navigator.audioSession.type = "playback";
+    if (!audio) audio = new (window.AudioContext || window.webkitAudioContext)();
+    if (audio.state === "suspended") audio.resume();
+  } catch (e) {}
+}
+function pitido() {
+  if (!aj().sonido || !audio) return;
+  try {
+    const t0 = audio.currentTime + 0.05;
+    [0, 0.25, 0.5].forEach((d, k) => {
+      const o = audio.createOscillator(), g = audio.createGain();
+      o.type = "square"; o.frequency.value = k === 2 ? 1320 : 880;
+      g.gain.setValueAtTime(0.0001, t0 + d);
+      g.gain.exponentialRampToValueAtTime(0.25, t0 + d + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + d + (k === 2 ? 0.4 : 0.18));
+      o.connect(g).connect(audio.destination);
+      o.start(t0 + d); o.stop(t0 + d + 0.45);
+    });
+  } catch (e) {}
+}
+let tDescanso = null;
+function empezarDescanso() {
+  prepararSonido();
+  const seg = aj().descanso;
+  S.descanso = { fin: Date.now() + seg * 1000, total: seg };
+  clearInterval(tDescanso);
+  tDescanso = setInterval(pintarDescanso, 250);
+  pintarDescanso();
+}
+function pintarDescanso() {
+  let capa = document.getElementById("capa-descanso");
+  const d = S.descanso;
+  if (!d || S.vista !== "entreno") { if (capa) capa.remove(); return; }
+  const queda = Math.ceil((d.fin - Date.now()) / 1000);
+  if (!capa) { capa = document.createElement("div"); capa.id = "capa-descanso"; document.body.appendChild(capa); }
+  if (queda <= 0) {
+    if (!d.avisado) {
+      d.avisado = true;
+      if (navigator.vibrate) navigator.vibrate([400, 150, 400, 150, 400]);
+      pitido();
+      setTimeout(() => { if (S.descanso === d) { S.descanso = null; clearInterval(tDescanso); pintarDescanso(); } }, 4000);
+    }
+    capa.innerHTML = `<div class="descanso fin"><span class="reloj">¡YA!</span><span class="lucky" style="flex:1;font-size:18px">A por la siguiente serie</span><button class="mini" data-a="finDescanso" aria-label="Cerrar">✕</button></div>`;
+    return;
+  }
+  const m = Math.floor(queda / 60), s = String(queda % 60).padStart(2, "0");
+  capa.innerHTML = `<div class="descanso" role="timer"><span class="reloj">${m}:${s}</span>
+    <span class="barra"><i style="width:${Math.max(0, 100 - (d.fin - Date.now()) / (d.total * 10))}%"></i></span>
+    <button class="mini" data-a="masDescanso" aria-label="15 segundos más">+15</button>
+    <button class="mini" data-a="finDescanso" aria-label="Saltar descanso">✕</button></div>`;
+}
+
+/* Mantiene la pantalla encendida mientras entrenas (si el móvil lo permite) */
+let candado = null;
+async function despierto(si) {
+  try {
+    if (si && "wakeLock" in navigator && !candado) { candado = await navigator.wakeLock.request("screen"); candado.addEventListener("release", () => { candado = null; }); }
+    if (!si && candado) { await candado.release(); candado = null; }
+  } catch (e) {}
+}
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && S.vista === "entreno") despierto(true); });
+
+/* ---------- récord ---------- */
+function celebrar(ejId, st) {
+  if (navigator.vibrate) navigator.vibrate([80, 60, 80, 60, 200]);
+  const capa = document.createElement("div");
+  capa.className = "celebra";
+  capa.innerHTML = `<div class="panel caja">${pelota("pelota")}
+    <div class="titulo">¡Nuevo récord!</div>
+    <p class="sub" style="margin:8px 0 16px">${esc(nombreEj(ejId))}<br><b style="color:var(--tinta);font-size:20px">${peso(st.peso)} × ${st.reps}</b></p>
+    <button class="boton">¡Genial!</button></div>`;
+  capa.addEventListener("click", () => capa.remove());
+  document.body.appendChild(capa);
+  const colores = ["#7B4FE0", "#7EE04A", "#3FA9F5", "#FFFFFF"];
+  for (let k = 0; k < 28; k++) {
+    const c = document.createElement("i");
+    c.className = "confeti";
+    c.style.left = Math.random() * 100 + "vw";
+    c.style.background = colores[k % 4];
+    c.style.animationDelay = Math.random() * .5 + "s";
+    document.body.appendChild(c);
+    setTimeout(() => c.remove(), 2400);
+  }
+}
+
+/* ---------- terminar y resumen ---------- */
+function terminar() {
+  const ses = S.trabajo;
+  if (!C.seriesHechas(ses)) {
+    // Sin ninguna serie hecha no se guarda nada
+    S.sesiones = S.sesiones.filter(s => s.fecha !== ses.fecha);
+    DB.borrarDoc(S.user.uid, "sesiones", ses.fecha).catch(fallo);
+    S.trabajo = null; S.descanso = null; despierto(false);
+    toast("No has marcado ninguna serie: no se guarda este entreno.");
+    ir("hoy"); return;
+  }
+  ses.fin = new Date().toISOString();
+  guardarTrabajo(true);
+  S.trabajo = null; S.descanso = null; despierto(false);
+  S.vista = "hoy";
+  S.hoja = { tipo: "resumen", fecha: ses.fecha };
+  pintar(); window.scrollTo(0, 0);
+}
+
+function hojaResumen(fecha) {
+  const ses = sesionDe(fecha); if (!ses) return "";
+  const recs = C.recordsDeSesion(S.sesiones, ses);
+  const min = ses.inicio && ses.fin ? Math.round((new Date(ses.fin) - new Date(ses.inicio)) / 60000) : null;
+  return `<h2>${esc(ses.nombreDia)}</h2><div class="sub">${esc(fechaLarga(fecha))}</div>
+    <div class="datos">
+      <div class="dato"><b>${C.seriesHechas(ses)}</b><span>Series</span></div>
+      <div class="dato"><b>${fmt(C.aUnidad(C.kilos(ses), U()), 0)}</b><span>${U()} levantados</span></div>
+      <div class="dato"><b>${min != null && min < 600 ? min : "—"}</b><span>Minutos</span></div>
+      <div class="dato"><b>${recs.length}</b><span>${recs.length === 1 ? "Récord" : "Récords"}</span></div>
+    </div>
+    ${recs.map(r => `<div class="marca">${pelota()}<div><b>${esc(nombreEj(r.ejercicioId))}</b><div class="sub">${peso(r.peso)} × ${r.reps} (antes ${peso(r.antes.peso)} × ${r.antes.reps})</div></div></div>`).join("")}
+    <div class="lista">${ses.ejercicios.filter(e => e.series.some(C.hecha)).map(e => `<div class="item"><span class="principal"><b>${esc(nombreEj(e.ejercicioId))}</b><span>${e.series.filter(C.hecha).map(s => `${fmt(C.aUnidad(s.peso, U()))}×${s.reps}`).join(" · ")}</span></span></div>`).join("")}</div>`;
+}
+
+/* ---------- elegir ejercicio (cambiar / añadir) ---------- */
+const clave = s => String(s || "").toLocaleLowerCase("es").normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
+function hojaEjercicios() {
+  return `<h2>${S.hoja.titulo}</h2>
+    <input type="search" data-buscar placeholder="Busca o escribe uno nuevo" value="${esc(S.hoja.q || "")}" autocomplete="off">
+    <div class="lista" id="lista-ej">${listaEj()}</div>`;
+}
+function listaEj() {
+  const q = clave(S.hoja.q);
+  const lista = S.ejercicios.filter(e => !q || clave(e.nombre).includes(q)).sort((a, b) => a.nombre.localeCompare(b.nombre, "es"));
+  const exacto = S.ejercicios.some(e => clave(e.nombre) === q);
+  return (q && !exacto ? `<button class="item" data-a="crearEj"><span class="letra" style="background:var(--verde);color:var(--tinta)">+</span><span class="principal"><b>Crear «${esc(S.hoja.q.trim())}»</b><span>Ejercicio nuevo</span></span></button>` : "")
+    + lista.map(e => `<button class="item" data-a="elegirEj" data-id="${esc(e.id)}"><span class="principal"><b>${esc(e.nombre)}</b></span><span class="flecha">›</span></button>`).join("");
+}
+function pintarListaEj() { const l = document.getElementById("lista-ej"); if (l) l.innerHTML = listaEj(); }
+function ejercicioElegido(id) {
+  const h = S.hoja; S.hoja = null;
+  if (h.para === "entreno") {
+    const ses = S.trabajo;
+    if (h.i != null) {
+      const e = ses.ejercicios[h.i];
+      ses.ejercicios[h.i] = { ejercicioId: id, series: e.series.map(() => ({ peso: null, reps: null, hecha: false })) };
+    } else ses.ejercicios.push({ ejercicioId: id, series: [1, 2, 3].map(() => ({ peso: null, reps: null, hecha: false })) });
+    guardarTrabajo(true);
+  } else if (h.para === "dia") {
+    S.borrador.dia.ejercicios.push({ ejercicioId: id, series: 3 });
+  }
+  repintar();
+}
+async function crearEjercicio() {
+  const nombre = (S.hoja.q || "").trim(); if (!nombre) return;
+  const e = { id: "e-" + Date.now().toString(36), nombre };
+  S.ejercicios.push(e);
+  DB.guardarDoc(S.user.uid, "ejercicios", e.id, e).catch(fallo);
+  ejercicioElegido(e.id);
+}
+
+/* ---------- RUTINA ---------- */
+function vRutina() {
+  const p = plan();
+  return cabecera() + `<main>
+    <div class="chapa">Tu rutina</div>
+    <section class="panel">
+      <h3>★ Semana tipo</h3>
+      <p class="sub">Toca un día para cambiar sus ejercicios y series.</p>
+      <div class="lista">${p ? p.dias.map((d, i) => d.ejercicios.length
+        ? `<button class="item" data-a="editarDia" data-i="${i}"><span class="letra">${LETRAS[i]}</span><span class="principal"><b>${esc(d.nombre || NOMBRES_DIA[i])}</b><span>${d.ejercicios.length} ejercicios · ${d.ejercicios.reduce((a, x) => a + x.series, 0)} series</span></span><span class="flecha">›</span></button>`
+        : `<button class="item descanso-dia" data-a="editarDia" data-i="${i}"><span class="letra">${LETRAS[i]}</span><span class="principal"><b>${NOMBRES_DIA[i]}</b><span>Descanso</span></span><span class="flecha">+</span></button>`).join("")
+        : `<p class="vacio">Cargando tu rutina…</p>`}</div>
+    </section>
+  </main>`;
+}
+function vDia() {
+  const { i, dia } = S.borrador;
+  return cabecera(NOMBRES_DIA[i], "cerrarDia") + `<main>
+    <section class="panel">
+      <div class="eti">Nombre del día</div>
+      <label class="campo"><input type="text" data-nombre value="${esc(dia.nombre)}" placeholder="Por ejemplo: Día 1 · Pierna" style="text-align:left;padding:0 12px;font-size:17px;margin-top:6px"></label>
+      <div class="lista">${dia.ejercicios.map((x, k) => `<div class="item editar">
+          <span class="principal"><b>${esc(nombreEj(x.ejercicioId))}</b><span>${x.series} ${x.series === 1 ? "serie" : "series"}</span></span>
+          <span class="controles"><button class="mini" data-a="serieDia" data-k="${k}" data-d="-1" aria-label="Una serie menos">−</button>
+          <button class="mini" data-a="serieDia" data-k="${k}" data-d="1" aria-label="Una serie más">+</button>
+          <button class="mini" data-a="subirDia" data-k="${k}" aria-label="Subir" ${k ? "" : "disabled"}>↑</button>
+          <button class="mini" data-a="quitarDia" data-k="${k}" aria-label="Quitar" style="background:#FFD9DB">✕</button></span>
+        </div>`).join("") || `<p class="vacio">Día de descanso. Añade ejercicios para convertirlo en día de entreno.</p>`}</div>
+    </section>
+    <button class="boton morado" data-a="anadirEjDia">+ Añadir ejercicio</button>
+    <button class="boton" data-a="guardarDia">Guardar</button>
+    ${dia.ejercicios.length ? `<div class="botones" style="justify-content:center"><button class="boton2 peligro" data-a="vaciarDia">Dejarlo como descanso</button></div>` : ""}
+  </main>`;
+}
+function guardarDia() {
+  const p = JSON.parse(JSON.stringify(plan()));
+  const { i, dia } = S.borrador;
+  dia.nombre = dia.nombre.trim() || (dia.ejercicios.length ? NOMBRES_DIA[i] : "");
+  p.dias[i] = dia; p.actualizado = new Date().toISOString();
+  S.planes = S.planes.map(x => x.id === p.id ? p : x);
+  DB.guardarDoc(S.user.uid, "planes", p.id, p).catch(fallo);
+  S.borrador = null;
+  toast("Rutina guardada");
+  ir("rutina");
+}
+
+/* ---------- PROGRESO ---------- */
+function vProgreso() {
+  const modo = S.prog.modo;
+  return cabecera() + `<main>
+    <div class="chapa">Tu progreso</div>
+    <div class="segmentos"><button class="${modo === "graficas" ? "on" : ""}" data-a="modo" data-m="graficas">Gráficas</button><button class="${modo === "historial" ? "on" : ""}" data-a="modo" data-m="historial">Historial</button></div>
+    ${modo === "graficas" ? graficas() : historial()}
+  </main>`;
+}
+function graficas() {
+  const conDatos = S.ejercicios.map(e => ({ e, p: C.puntosEjercicio(S.sesiones, e.id) })).filter(x => x.p.length);
+  if (!conDatos.length) return `<section class="panel vacio">Cuando registres tu primer entreno, aquí verás cómo suben tus pesos.</section>`;
+  conDatos.sort((a, b) => a.e.nombre.localeCompare(b.e.nombre, "es"));
+  let sel = conDatos.find(x => x.e.id === S.prog.ej);
+  if (!sel) { sel = conDatos.slice().sort((a, b) => a.p[a.p.length - 1].fecha < b.p[b.p.length - 1].fecha ? 1 : -1)[0]; S.prog.ej = sel.e.id; }
+  const m = C.mejorMarca(S.sesiones, sel.e.id);
+  const pts = sel.p, primero = pts[0].peso, ultimo = pts[pts.length - 1].peso;
+  return `<section class="panel">
+    <h3>★ Peso por ejercicio</h3>
+    <select class="selector" data-sel-ej aria-label="Ejercicio">${conDatos.map(x => `<option value="${esc(x.e.id)}" ${x === sel ? "selected" : ""}>${esc(x.e.nombre)}</option>`).join("")}</select>
+    ${svgGrafica(pts)}
+    <div class="datos" style="margin-top:12px">
+      <div class="dato"><b>${pts.length}</b><span>${pts.length === 1 ? "Día" : "Días"}</span></div>
+      <div class="dato"><b>${ultimo >= primero ? "+" : ""}${fmt(C.aUnidad(ultimo - primero, U()))}</b><span>${U()} desde el inicio</span></div>
+    </div>
+    ${m ? `<div class="marca">${pelota()}<div><div class="eti">Mejor marca</div><b style="font-size:20px">${peso(m.peso)} × ${m.reps}</b><div class="sub">${esc(fechaLarga(m.fecha))}</div></div></div>` : ""}
+  </section>`;
+}
+function svgGrafica(pts) {
+  const W = 340, H = 190, iz = 44, de = 12, ar = 14, ab = 30;
+  const u = U(), ys = pts.map(p => C.aUnidad(p.peso, u));
+  let lo = Math.min(...ys), hi = Math.max(...ys);
+  if (hi - lo < 1) { lo -= 2.5; hi += 2.5; }
+  const pad = (hi - lo) * .12; lo = Math.max(0, lo - pad); hi += pad;
+  const x = k => pts.length === 1 ? (iz + W - de) / 2 : iz + k * (W - iz - de) / (pts.length - 1);
+  const y = v => ar + (hi - v) * (H - ar - ab) / (hi - lo);
+  const linea = ys.map((v, k) => `${x(k).toFixed(1)},${y(v).toFixed(1)}`).join(" ");
+  const marcas = [lo, (lo + hi) / 2, hi];
+  return `<svg class="grafica" viewBox="0 0 ${W} ${H}" role="img" aria-label="Gráfica de peso">
+    <rect x="${iz}" y="${ar}" width="${W - iz - de}" height="${H - ar - ab}" rx="10" fill="#F7F4FF" stroke="#1E1640" stroke-width="2.5"/>
+    ${marcas.map(v => `<line x1="${iz}" x2="${W - de}" y1="${y(v)}" y2="${y(v)}" stroke="#D9D2EE" stroke-width="1.5" stroke-dasharray="4 4"/><text x="${iz - 6}" y="${y(v) + 4}" text-anchor="end" font-size="11" fill="#6A6290" font-weight="800">${fmt(v, 0)}</text>`).join("")}
+    <polyline points="${linea}" fill="none" stroke="#1E1640" stroke-width="7" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="${linea}" fill="none" stroke="#7B4FE0" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+    ${ys.map((v, k) => `<circle cx="${x(k)}" cy="${y(v)}" r="${pts.length > 30 ? 3 : 5}" fill="${k === ys.length - 1 ? "#7EE04A" : "#fff"}" stroke="#1E1640" stroke-width="2.5"/>`).join("")}
+    <text x="${iz}" y="${H - 10}" font-size="11" fill="#6A6290" font-weight="800">${esc(fechaLarga(pts[0].fecha))}</text>
+    ${pts.length > 1 ? `<text x="${W - de}" y="${H - 10}" text-anchor="end" font-size="11" fill="#6A6290" font-weight="800">${esc(fechaLarga(pts[pts.length - 1].fecha))}</text>` : ""}
+  </svg>`;
+}
+function historial() {
+  const ses = S.sesiones.filter(C.entrenada).sort((a, b) => a.fecha < b.fecha ? 1 : -1);
+  if (!ses.length) return `<section class="panel vacio">Aún no hay entrenos guardados.</section>`;
+  return `<section class="panel"><h3>★ Días entrenados</h3><div class="lista">${ses.map(s => `
+    <button class="item" data-a="verDia" data-f="${s.fecha}"><span class="letra">${LETRAS[C.diaSemana(s.fecha)]}</span>
+      <span class="principal"><b>${esc(s.nombreDia || "Entreno")}</b><span>${esc(fechaLarga(s.fecha))} · ${C.seriesHechas(s)} series · ${fmt(C.aUnidad(C.kilos(s), U()), 0)} ${U()}</span></span><span class="flecha">›</span></button>`).join("")}</div></section>`;
+}
+
+/* ---------- AJUSTES ---------- */
+function vAjustes() {
+  const a = aj();
+  const m = Math.floor(a.descanso / 60), s = String(a.descanso % 60).padStart(2, "0");
+  return cabecera() + `<main>
+    <div class="chapa">Ajustes</div>
+    <section class="panel">
+      <div class="ajuste"><div><b>Descanso entre series</b><div class="sub">Vibra y suena al acabar</div></div>
+        <div class="fila"><button class="mini" data-a="descanso" data-d="-15" aria-label="Menos">−</button><span class="valor">${m}:${s}</span><button class="mini" data-a="descanso" data-d="15" aria-label="Más">+</button></div></div>
+      <div class="ajuste"><div><b>Sonido al acabar el descanso</b><div class="sub">Pitido con la app abierta</div></div><div class="interruptor"><button class="${a.sonido ? "on" : ""}" data-a="sonido" data-s="1">Sí</button><button class="${a.sonido ? "" : "on"}" data-a="sonido" data-s="0">No</button></div></div>
+      <div class="ajuste"><b>Modo</b><div class="interruptor"><button class="${a.tema === "dia" ? "on" : ""}" data-a="tema" data-t="dia">Día</button><button class="${a.tema === "noche" ? "on" : ""}" data-a="tema" data-t="noche">Noche</button></div></div>
+      <div class="ajuste"><b>Unidad de peso</b><div class="interruptor"><button class="${a.unidad === "kg" ? "on" : ""}" data-a="unidad" data-u="kg">kg</button><button class="${a.unidad === "lb" ? "on" : ""}" data-a="unidad" data-u="lb">lb</button></div></div>
+    </section>
+    <section class="panel">
+      <h3>★ Tu cuenta</h3>
+      <p class="sub" style="margin:6px 0 12px">${esc(S.user.email || "")}</p>
+      <button class="boton2" data-a="salir">Cerrar sesión</button>
+    </section>
+    <p class="sub" style="text-align:center">FORKY ${VERSION}</p>
+  </main>`;
+}
+
+/* ---------- hojas ---------- */
+function pintarHoja() {
+  const h = S.hoja; if (!h) return "";
+  let dentro = "";
+  if (h.tipo === "resumen") dentro = hojaResumen(h.fecha) + `<button class="boton" data-a="cerrarHoja">Cerrar</button>`;
+  if (h.tipo === "detalle") dentro = hojaResumen(h.fecha) + `<button class="boton" data-a="cerrarHoja">Cerrar</button>
+    <div class="botones" style="justify-content:center"><button class="boton2 peligro" data-a="borrarSesion" data-f="${h.fecha}">${h.confirmar ? "¿Seguro? Toca otra vez para borrar" : "Borrar este entreno"}</button></div>`;
+  if (h.tipo === "ejercicios") dentro = hojaEjercicios();
+  if (h.tipo === "elegirDia") {
+    const p = plan();
+    dentro = `<h2>¿Qué entrenas hoy?</h2><div class="lista">${p.dias.map((d, i) => d.ejercicios.length ? `<button class="item" data-a="empezarDia" data-i="${i}"><span class="letra">${LETRAS[i]}</span><span class="principal"><b>${esc(d.nombre)}</b><span>${d.ejercicios.length} ejercicios</span></span><span class="flecha">›</span></button>` : "").join("")}
+      <button class="item" data-a="empezarDia" data-i="-1"><span class="letra" style="background:var(--verde);color:var(--tinta)">+</span><span class="principal"><b>Entreno libre</b><span>Empiezas vacío y añades lo que hagas</span></span></button></div>`;
+  }
+  return `<div class="fondo-hoja" data-a="fondoHoja"><div class="hoja" role="dialog">${dentro}</div></div>`;
+}
+
+/* ---------- acciones ---------- */
+const acciones = {
+  entrar: () => DB.entrar().catch(e => { if (e && e.code !== "auth/popup-closed-by-user") toast("No se ha podido entrar: " + (e.code || e.message)); }),
+  ir: b => ir(b.dataset.v),
+  empezar: () => empezar(),
+  elegirDia: () => { S.hoja = { tipo: "elegirDia" }; repintar(); },
+  empezarDia: b => { S.hoja = null; empezar(+b.dataset.i); },
+  resumen: b => { S.hoja = { tipo: "resumen", fecha: b.dataset.f }; repintar(); },
+  cerrarHoja: () => { S.hoja = null; repintar(); },
+  fondoHoja: (b, ev) => { if (ev.target === b) { S.hoja = null; repintar(); } },
+  salirEntreno: () => { guardarTrabajo(true); S.trabajo = null; S.descanso = null; despierto(false); ir("hoy"); },
+  check: b => marcarSerie(+b.dataset.i, +b.dataset.j),
+  masSerie: b => { const e = S.trabajo.ejercicios[+b.dataset.i]; e.series.push({ peso: null, reps: null, hecha: false }); guardarTrabajo(true); repintar(); },
+  menosSerie: b => { const e = S.trabajo.ejercicios[+b.dataset.i]; if (e.series.length > 1) e.series.pop(); guardarTrabajo(true); repintar(); },
+  saltar: b => { const e = S.trabajo.ejercicios[+b.dataset.i]; e.saltado = !e.saltado; guardarTrabajo(true); repintar(); },
+  cambiar: b => { S.hoja = { tipo: "ejercicios", titulo: "Cambiar por…", para: "entreno", i: +b.dataset.i, q: "" }; repintar(); },
+  anadirEj: () => { S.hoja = { tipo: "ejercicios", titulo: "Añadir ejercicio", para: "entreno", i: null, q: "" }; repintar(); },
+  elegirEj: b => ejercicioElegido(b.dataset.id),
+  crearEj: () => crearEjercicio(),
+  terminar: () => terminar(),
+  masDescanso: () => { if (S.descanso) { S.descanso.fin += 15000; S.descanso.total += 15; pintarDescanso(); } },
+  finDescanso: () => { S.descanso = null; clearInterval(tDescanso); pintarDescanso(); },
+  editarDia: b => { const i = +b.dataset.i; S.borrador = { i, dia: JSON.parse(JSON.stringify(plan().dias[i])) }; ir("dia"); },
+  cerrarDia: () => { S.borrador = null; ir("rutina"); },
+  serieDia: b => { const x = S.borrador.dia.ejercicios[+b.dataset.k]; x.series = Math.min(10, Math.max(1, x.series + +b.dataset.d)); repintar(); },
+  subirDia: b => { const k = +b.dataset.k, l = S.borrador.dia.ejercicios; if (k > 0) [l[k - 1], l[k]] = [l[k], l[k - 1]]; repintar(); },
+  quitarDia: b => { S.borrador.dia.ejercicios.splice(+b.dataset.k, 1); repintar(); },
+  anadirEjDia: () => { S.hoja = { tipo: "ejercicios", titulo: "Añadir ejercicio", para: "dia", q: "" }; repintar(); },
+  vaciarDia: () => { S.borrador.dia.ejercicios = []; S.borrador.dia.nombre = ""; repintar(); },
+  guardarDia: () => guardarDia(),
+  modo: b => { S.prog.modo = b.dataset.m; repintar(); },
+  verDia: b => { S.hoja = { tipo: "detalle", fecha: b.dataset.f }; repintar(); },
+  borrarSesion: b => {
+    if (!S.hoja.confirmar) { S.hoja.confirmar = true; repintar(); return; }
+    const f = b.dataset.f;
+    S.sesiones = S.sesiones.filter(s => s.fecha !== f);
+    DB.borrarDoc(S.user.uid, "sesiones", f).catch(fallo);
+    S.hoja = null; toast("Entreno borrado"); repintar();
+  },
+  descanso: b => guardarAjustes({ descanso: Math.min(300, Math.max(30, aj().descanso + +b.dataset.d)) }),
+  tema: b => { guardarAjustes({ tema: b.dataset.t }); aplicarTema(); },
+  unidad: b => guardarAjustes({ unidad: b.dataset.u }),
+  sonido: b => { guardarAjustes({ sonido: b.dataset.s === "1" }); if (b.dataset.s === "1") { prepararSonido(); pitido(); } },
+  salir: () => DB.salir()
+};
+document.addEventListener("click", ev => {
+  const b = ev.target.closest("[data-a]");
+  if (!b || b.disabled) return;
+  const f = acciones[b.dataset.a];
+  if (f) f(b, ev);
+});
+$app.addEventListener("change", ev => {
+  if (ev.target.matches("[data-sel-ej]")) { S.prog.ej = ev.target.value; repintar(); }
+});
+$app.addEventListener("input", ev => {
+  if (ev.target.matches("[data-nombre]") && S.borrador) S.borrador.dia.nombre = ev.target.value;
+});
+$app.addEventListener("keydown", ev => {
+  // Intro en el peso salta a las repeticiones; en las repeticiones, marca la serie
+  const t = ev.target;
+  if (ev.key !== "Enter" || !t.dataset.k) return;
+  ev.preventDefault();
+  if (t.dataset.k === "peso") { const r = $app.querySelector(`input[data-i="${t.dataset.i}"][data-j="${t.dataset.j}"][data-k="reps"]`); if (r) r.focus(); }
+  else { t.blur(); marcarSerie(+t.dataset.i, +t.dataset.j); }
+});
+window.addEventListener("online", () => pintarSiSePuede());
+window.addEventListener("offline", () => pintarSiSePuede());
+
+/* ---------- aviso corto ---------- */
+let tToast = null;
+function toast(texto) {
+  let t = document.querySelector(".toast");
+  if (!t) { t = document.createElement("div"); t.className = "toast"; t.setAttribute("role", "status"); document.body.appendChild(t); }
+  t.textContent = texto;
+  clearTimeout(tToast); tToast = setTimeout(() => t.remove(), 3200);
+}
+
+/* ---------- versión instalable ---------- */
+if ("serviceWorker" in navigator && !LOCAL) navigator.serviceWorker.register("sw.js").catch(() => {});
+
+iniciar();

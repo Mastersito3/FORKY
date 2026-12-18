@@ -1,14 +1,14 @@
 {
   "name": "FORKY",
   "short_name": "FORKY",
-  "description": "Registro de entreno de fuerza y progreso",
+  "description": "Tu entreno de gym: pesos, descansos, récords y progreso",
   "id": "./",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "orientation": "any",
-  "background_color": "#04040C",
-  "theme_color": "#04040C",
+  "background_color": "#6FC4FF",
+  "theme_color": "#6FC4FF",
   "lang": "es",
   "categories": ["health", "fitness"],
   "icons": [
