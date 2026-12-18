@@ -7,7 +7,7 @@ import * as C from "./calc.js";
 import { rutinaParaCargar, RUTINA_ID } from "./rutina-pdf.js";
 import { GOOGLE_CLIENT_ID } from "./config.js";
 
-export const VERSION = "2.0.2";
+export const VERSION = "2.0.3";
 const LOCAL = new URLSearchParams(location.search).has("local");
 const DB = await import(LOCAL ? "./db-local.js" : "./db.js");
 
