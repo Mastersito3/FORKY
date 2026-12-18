@@ -5,8 +5,9 @@
 
 import * as C from "./calc.js";
 import { rutinaParaCargar, RUTINA_ID } from "./rutina-pdf.js";
+import { GOOGLE_CLIENT_ID } from "./config.js";
 
-export const VERSION = "2.0.1";
+export const VERSION = "2.0.2";
 const LOCAL = new URLSearchParams(location.search).has("local");
 const DB = await import(LOCAL ? "./db-local.js" : "./db.js");
 
@@ -87,7 +88,8 @@ async function sembrarRutina() {
 async function iniciar() {
   try { await DB.iniciarFirebase(); }
   catch (e) { $app.innerHTML = `<div class="entrada"><p class="panel liso">No se ha podido conectar. Revisa la conexión y vuelve a abrir FORKY.</p></div>`; return; }
-  if (!LOCAL && DB.resultadoRedireccion) DB.resultadoRedireccion().catch(() => {});
+  // Si se entró con redirección (algunos móviles), aquí llega el resultado o el error
+  if (!LOCAL && DB.resultadoRedireccion) DB.resultadoRedireccion().catch(e => { S.errorEntrada = mensajeError(e); if (!S.user) pintarEntrada(); });
   let quitar = null;
   DB.alCambiarUsuario(u => {
     if (quitar) { quitar(); quitar = null; }
@@ -107,15 +109,53 @@ async function iniciar() {
   });
 }
 
+const mensajeError = e => {
+  const c = (e && e.code) || "";
+  if (c === "auth/popup-closed-by-user" || c === "auth/cancelled-popup-request") return "";
+  if (c === "auth/unauthorized-domain") return "Este dominio no está autorizado en Firebase (Authentication → Configuración → Dominios autorizados).";
+  if (c === "auth/network-request-failed") return "Sin conexión. Prueba otra vez con internet.";
+  return "No se ha podido entrar" + (c ? ` (${c})` : "") + ".";
+};
+
+/* Botón oficial de Google (Google Identity Services). En el móvil es la forma
+   fiable de entrar: Google devuelve la cuenta directamente a la página, sin
+   ventanas ni redirecciones que el navegador puede cortar. Necesita
+   GOOGLE_CLIENT_ID en js/config.js. */
+let gis = null;
+function cargarGIS() {
+  if (gis) return gis;
+  gis = new Promise((res, rej) => {
+    const sc = document.createElement("script");
+    sc.src = "https://accounts.google.com/gsi/client"; sc.async = true;
+    sc.onload = () => {
+      window.google.accounts.id.initialize({
+        client_id: GOOGLE_CLIENT_ID, ux_mode: "popup",
+        callback: r => DB.entrarConToken(r.credential).catch(e => { S.errorEntrada = mensajeError(e); pintarEntrada(); })
+      });
+      res();
+    };
+    sc.onerror = () => { gis = null; rej(new Error("No se pudo cargar el botón de Google.")); };
+    document.head.appendChild(sc);
+  });
+  return gis;
+}
+
 function pintarEntrada() {
+  const conGIS = !!GOOGLE_CLIENT_ID && !LOCAL;
   $app.innerHTML = `<div class="entrada">
     <img src="icons/icon.svg" alt="">
     <div class="logo">FORKY</div>
     <div class="panel">
       <p class="sub" style="margin-bottom:14px">Tus pesos, tus descansos y tus récords, en tu cuenta de Google.</p>
-      <button class="boton" data-a="entrar">Entrar con Google</button>
+      ${conGIS ? `<div id="gbtn" style="display:flex;justify-content:center;min-height:44px;margin-bottom:12px"></div>` : ""}
+      <button class="${conGIS ? "boton2" : "boton"}" data-a="entrar">${conGIS ? "Otra forma de entrar" : "Entrar con Google"}</button>
+      ${S.errorEntrada ? `<p class="sub" style="margin-top:12px;color:#C0242C">${esc(S.errorEntrada)}</p>` : ""}
     </div>
   </div>`;
+  if (conGIS) cargarGIS().then(() => {
+    const h = document.getElementById("gbtn"); if (!h) return;
+    window.google.accounts.id.renderButton(h, { type: "standard", theme: "filled_blue", size: "large", text: "continue_with", shape: "pill", locale: "es", width: 260 });
+  }).catch(e => { const h = document.getElementById("gbtn"); if (h) h.textContent = e.message; });
 }
 
 /* No repinta mientras escribes un peso: se perdería el cursor */
@@ -607,7 +647,7 @@ function pintarHoja() {
 
 /* ---------- acciones ---------- */
 const acciones = {
-  entrar: () => DB.entrar().catch(e => { if (e && e.code !== "auth/popup-closed-by-user") toast("No se ha podido entrar: " + (e.code || e.message)); }),
+  entrar: () => { S.errorEntrada = ""; DB.entrar().catch(e => { S.errorEntrada = mensajeError(e); if (S.errorEntrada && !S.user) pintarEntrada(); }); },
   ir: b => ir(b.dataset.v),
   empezar: () => empezar(),
   elegirDia: () => { S.hoja = { tipo: "elegirDia" }; repintar(); },
