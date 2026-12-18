@@ -22,4 +22,4 @@ export const FIREBASE_SDK = "13.0.0";
    Google → Configuración del SDK web). Tampoco es secreto. Con él, la entrada
    usa el botón oficial de Google dentro de la página y funciona la copia en
    Google Drive. Vacío = solo la ventana emergente de Firebase y sin Drive. */
-export const GOOGLE_CLIENT_ID = "";
+export const GOOGLE_CLIENT_ID = "900968559175-av8d1nn8fed2960dhcbkqvi5o5rhu0n6.apps.googleusercontent.com";
